@@ -1,72 +1,254 @@
 # Tomato Live
 
-**[Windows, GitHub publication and Render deployment](DEPLOY.md)** · [Render configuration](render.yaml) · [Integration tests](test_api.py)
+[Live API](https://tomato-live-zi0r.onrender.com) · [Swagger UI](https://tomato-live-zi0r.onrender.com/docs) · [OpenAPI schema](https://tomato-live-zi0r.onrender.com/openapi.json) · [Health check](https://tomato-live-zi0r.onrender.com/health) · [Deployment guide](DEPLOY.md)
 
-FastAPI, SQLite WAL with R*Tree, durable dispatch queue and SSE. One city, one host. Python 3.12 with SQLite R*Tree enabled.
+Tomato Live dispatches food orders to nearby riders and streams delivery progress to customers. When a restaurant marks an order ready, a background worker offers it to the nearest eligible rider. The rider has **30 seconds** to accept. Customers can follow the assigned rider’s location, order status and estimated arrival time over Server-Sent Events (SSE).
 
-## Run the evaluation server on Linux or macOS
+> [!IMPORTANT]
+> The public demo accepts synthetic users and mock payments. Use test data only. Render’s free instance may take 50 seconds or more to wake up. Its local database can be lost on restart or redeployment.
 
-```sh
+## Quick start
+
+Use Python 3.12 or 3.13 with SQLite R*Tree support. Run the commands from the repository root.
+
+~~~sh
+git clone https://github.com/Priyanshu87571/Tomato.git
+cd Tomato
+~~~
+
+**Windows PowerShell**
+
+~~~powershell
 python -m venv .venv
-. .venv/bin/activate
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe run_eval.py
+~~~
+
+**Linux or macOS**
+
+~~~sh
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install -r requirements.txt
-export JWT_SECRET="$(python -c 'import secrets; print(secrets.token_hex(32))')"
-sh run.sh
-```
+python run_eval.py
+~~~
 
-Alternatively run `docker build -t tomato-live .` and `docker run --rm -p 8000:8000 -v tomato-data:/data -e JWT_SECRET tomato-live`. Open http://localhost:8000/docs for Swagger, /openapi.json for schemas and /health for liveness. PORT defaults to 8000. DB defaults to tomato.db outside Docker. Use local persistent storage.
+Open [local Swagger UI](http://127.0.0.1:8000/docs). The [health endpoint](http://127.0.0.1:8000/health) should return `{"ok":true}`. The evaluation launcher binds to loopback and creates a fresh database each time. On Windows, it stores test runs under `%LOCALAPPDATA%\TomatoLive`.
 
-**Evaluation only.** run.sh enables EVAL_ENABLED=1 and sets WEBHOOK_SECRET=whsec_aiopen_r2_test. Anyone can create test users and simulate payments. Never use those settings for real payments. For private operation start `python -m uvicorn api:app` directly with independent secret environment variables and provision users separately. Keep JWT_SECRET stable across restarts or existing tokens expire on restart. Tokens last 24 hours. With the same exported JWT_SECRET as the server, mint an operator token locally using `python -c 'from api import token; print(token("ops","admin"))'`.
+### Verify a complete delivery
 
-## Try a complete order
+Keep the server running. In a second terminal, run [check_stream.py](check_stream.py) from the project directory. The script creates test actors, submits a signed payment, accepts a rider offer and checks that movement, pickup and delivery update the same SSE stream.
 
-Use JSON under /api. Send Authorization bearer tokens from the fixture endpoint. Errors use `{"error":{"code":409,"message":"..."}}`. See simulate.py for an executable client including exact signing.
+~~~powershell
+# Windows PowerShell
+.\.venv\Scripts\python.exe check_stream.py
+~~~
 
-1. POST /eval/actors with `{"riders":1,"restaurants":1,"customers":1,"near":{"lat":12.97,"lng":77.59},"rider_capacity":2}`. Actors start at near. Send rider POST /riders/{id}/location with lat and lng every five seconds.
-2. As customer POST /orders with a unique Idempotency-Key and `{"restaurant_id":"...","items":[{"name":"Pasta","price":500,"quantity":2}],"delivery_location":{"lat":12.98,"lng":77.58}}`. Prices and webhook amount are integer minor units. A positive total can replace items. The mock trusts supplied prices. Missing destination defaults to pickup. Same customer and key return the current order, changed input gives 409.
-3. POST /payments/webhook with `{"id":"evt_1","type":"payment.succeeded","data":{"order_id":"...","amount":1000}}`. Send X-Signature with t=UNIX,v1=HEX using HMAC-SHA256 over timestamp, a dot and exact request bytes. Five-minute tolerance. Replays return 409 without changing state. Payment leaves the order PLACED.
-4. Restaurant POST /orders/{id}/status with `{"status":"ACCEPTED"}` then READY. Customer may cancel PLACED. Restaurant or admin may cancel until pickup using CANCELLED. Refunds are outside this mock.
-5. Rider GET /riders/{id}/offers, POST /riders/{id}/offers/{offerId}/accept with no body, then post PICKED_UP and DELIVERED to the status endpoint. Admin may apply legal transitions.
-6. Customer GET /orders/{id} or stream snapshots with `curl -N -H "Authorization: Bearer $TOKEN" "http://localhost:8000/api/orders/$ID/track"`. Each SSE data line is JSON. Latest state sampled every 500 ms, heartbeat every 15 seconds, terminal state ends stream. Fast changes can coalesce. Reconnect for current state. ETA assumes 20 km/h straight-line travel via pickup plus two minutes for handoff. Offline or unassigned means unknown ETA.
-7. POST /support/ask with `{"order_id":"...","question":"Why is it late?"}`. With OPENAI_API_KEY the question goes to GPT-4o-mini for tool selection. Without a key or if the provider fails, a small offline multinomial naive Bayes classifier selects track_order or explain_delay. The training phrases are in intent.py. No model writes user-facing facts. The server binds the order ID and permissions, reads a snapshot and renders facts. GET /admin/delays lists up to 100 oldest active updates with stage classifications. These indicate possible bottlenecks, not verified causes. Per-process limits allow 30 support requests and 120 location writes per actor per minute.
+~~~sh
+# Linux or macOS
+.venv/bin/python check_stream.py
+~~~
 
-## Concurrency and scaling
+Expected output is `SSE location, ETA and status passed`. Set the `URL` environment variable to a server origin without a trailing slash to check another deployment.
 
-READY and the queue insert commit together. dispatch.py polls every 100 ms and processes up to 32 due jobs per transaction. R*Tree narrows the search, then Haversine distance ranks riders within RADIUS_KM (default 5). Pings replace one position and spatial entry. After 60 seconds of silence riders are excluded even if the index still contains them.
+## Architecture
 
-BEGIN IMMEDIATE serializes writers. One offer per order reserves capacity alongside active deliveries. Acceptance checks ownership, expiry, online state, remaining capacity and an empty rider field under the write lock. Assignment and queue cleanup commit together. After 30 seconds the old ID fails even before the worker runs. The worker tries unvisited eligible riders before restarting the cycle. No capacity triggers a one-second retry. Jobs survive restart.
+The FastAPI application, dispatch worker and SSE endpoint run in one process. SQLite stores orders, jobs, offers and the latest rider positions. Write-ahead logging (WAL) lets readers continue while a writer commits.
 
-SQLite has one writer. For multiple hosts move dispatch to transactional row locks in PostgreSQL/PostGIS and fan out changes through pub/sub to avoid per-subscriber polling. ## Batching, surge and limits
+~~~mermaid
+flowchart LR
+    C[Customer] -->|Place order| A[FastAPI]
+    P[Mock provider] -->|Signed payment| A
+    R[Restaurant] -->|Mark ready| A
+    D[Rider] -->|Location and acceptance| A
+    A -->|Transactional writes| S[(SQLite WAL + R*Tree)]
+    S -->|Due jobs| W[Dispatch worker]
+    W -->|Reserve offer| S
+    S -->|Current offers| A
+    A -->|Offer polling| D
+    S -->|Order snapshots| T[SSE tracking]
+    T -->|Status, location and ETA| C
+~~~
 
-GET /api/riders/{id}/route returns pickup and drop-off stops for the authenticated rider. Ready orders from the same restaurant with destinations within 1 km are paired for one pickup and nearer drop-off first. After pickup the plan is recomputed from the current rider position. The plan is advisory. ETA is per order and excludes the extra stop.
+| Module | Responsibility |
+| --- | --- |
+| [api.py](api.py) | Authentication, validation, orders, payments, offer acceptance and SSE |
+| [dispatch.py](dispatch.py) | Database schema, spatial search, queue processing and offer expiry |
+| [routing.py](routing.py) | Shared pickups and drop-off sequencing |
+| [support.py](support.py) and [intent.py](intent.py) | Tool selection, authorized order lookup and delay classification |
 
-At equal pickup distance dispatch normally favors a compatible same-restaurant batch. With at least 20 due jobs it instead prioritizes an idle rider to spread pickup work. The distance, freshness, timeout and capacity checks still apply. This threshold measures citywide queue pressure. Location and support limits return HTTP 429 when exceeded.
+## Order lifecycle
 
-## Walkthrough
+~~~text
+PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED
+~~~
 
-- **Two accept requests** — a write transaction verifies the offer, atomically changes the unassigned READY row and deletes the offer. A competing request sees no valid offer. A failed transaction rolls back all three operations.
-- **Late rider** — the timestamp check runs after acquiring the write lock. At or after the deadline the endpoint returns 409 even if the background worker has not rotated the offer yet.
-- **Location volume** — 100 riders at five-second intervals average 20 pings per second. Each update replaces the last point in a single transaction. Space grows with riders rather than ping history. The local writer lock limits simultaneous write contention. The load test does not establish sustained 50,000-order daily capacity.
+| Action | Who performs it | Effect |
+| --- | --- | --- |
+| Place an order | Customer | Creates a `PLACED` order with a customer-scoped idempotency key |
+| Confirm payment | Mock provider | Records payment while the order remains `PLACED` |
+| Accept and prepare | Restaurant | Moves a paid order to `ACCEPTED`, then to `READY` |
+| Accept an offer | Rider | Assigns the rider while the order remains `READY` |
+| Pick up and deliver | Assigned rider | Moves the order to `PICKED_UP`, then `DELIVERED` |
 
-## Verification
+Customers can cancel their own `PLACED` orders. Restaurants and admins can cancel before pickup. Cancellation stops dispatch and removes pending offers. Admins can apply legal transitions. The mock payment flow does not issue refunds.
 
-```sh
+## API reference
+
+Send JSON request bodies and use `Authorization: Bearer <token>` for protected routes. Tokens expire after 24 hours. In Swagger UI, select **Authorize** and paste the token value. Access is scoped to the authenticated actor and their relationship to the order.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health` | Check service availability |
+| POST | `/api/eval/actors` | Create test actors and JWTs when evaluation is enabled |
+| POST | `/api/orders` | Create an order with an `Idempotency-Key` header |
+| POST | `/api/payments/webhook` | Confirm a mock payment using `X-Signature` |
+| POST | `/api/orders/{id}/status` | Apply a legal transition or cancellation |
+| GET | `/api/orders/{id}` | Read the current order, including `id`, `status` and `total` |
+| GET | `/api/orders/{id}/track` | Subscribe to SSE snapshots |
+| POST | `/api/riders/{id}/location` | Update the rider’s coordinates |
+| GET | `/api/riders/{id}/offers` | List pending offers, optionally using `?wait=8` |
+| POST | `/api/riders/{id}/offers/{offerId}/accept` | Claim a valid offer with an empty request body |
+| GET | `/api/riders/{id}/route` | Read the rider’s suggested pickup and delivery stops |
+| POST | `/api/support/ask` | Ask about order progress or a delay |
+| GET | `/api/admin/delays` | Review up to 100 active orders, oldest update first |
+
+Errors follow a common format, for example `{"error":{"code":409,"message":"Offer expired or unavailable"}}`.
+
+### Test actors and order creation
+
+Send this body to `POST /api/eval/actors`.
+
+~~~json
+{
+  "riders": 1,
+  "restaurants": 1,
+  "customers": 1,
+  "near": {"lat": 12.97, "lng": 77.59},
+  "rider_capacity": 2
+}
+~~~
+
+Each actor has an `id` and `token`. Riders also have a `capacity`. Use the customer token and a unique `Idempotency-Key` to call `POST /api/orders`. Replace the restaurant ID with the one returned above.
+
+~~~json
+{
+  "restaurant_id": "<restaurant-id>",
+  "items": [{"name": "Pasta", "price": 500, "quantity": 2}],
+  "delivery_location": {"lat": 12.98, "lng": 77.58}
+}
+~~~
+
+The total is 1,000 minor currency units. The mock accepts client-supplied prices or a positive `total` in place of items. An omitted destination defaults to the pickup point. Repeating the same customer, key and payload returns the current order. Reusing the key with a different payload returns HTTP 409.
+
+### Payment verification
+
+The webhook accepts `payment.succeeded` events. The amount must match the order total. Sign the exact bytes sent over HTTP, including any whitespace. [simulate.py](simulate.py) provides a reusable signing helper.
+
+~~~python
+import httpx
+from simulate import signed
+
+# Use the order JSON returned by POST /api/orders.
+def confirm_payment(order):
+    response = httpx.post(
+        "http://127.0.0.1:8000/api/payments/webhook",
+        **signed(order),
+    )
+    response.raise_for_status()
+    return response.json()
+~~~
+
+The header is `X-Signature: t=<unix-seconds>,v1=<hex-digest>`. The digest is HMAC-SHA256 over the timestamp, a period and the raw body, using the webhook secret. The server allows five minutes of clock skew. Duplicate events and repeat payments return HTTP 409 without applying payment twice.
+
+### Live tracking
+
+Set `TOKEN` to the customer JWT and `ID` to the order ID. Run this command in a POSIX shell.
+
+~~~sh
+curl -N -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:8000/api/orders/$ID/track"
+~~~
+
+The stream sends an initial JSON snapshot and samples for changes every 500 ms. It sends an idle heartbeat about every 15 seconds and closes on delivery, cancellation or token expiry. Rapid changes can appear together in one snapshot. Reconnecting returns the latest state.
+
+The ETA assumes straight-line travel at 20 km/h. Before pickup it includes the trip to the restaurant and two minutes for handoff. An unassigned or offline rider has an unknown ETA. Delivery sets the ETA to zero.
+
+### Order support
+
+~~~json
+{"order_id": "<order-id>", "question": "Why is it late?"}
+~~~
+
+The support endpoint checks access before selecting `track_order` or `explain_delay`. With `OPENAI_API_KEY` configured, GPT-4o-mini selects the tool. Otherwise a local multinomial naive Bayes classifier handles the question. The server supplies the authorized order ID and renders the answer from a fresh database snapshot.
+
+Operations staff can distinguish pending payment, preparation, dispatch, pickup, stale location and transit. These categories describe the observed stage. The system cannot infer an unreported cause such as traffic.
+
+## Dispatch guarantees
+
+**How does the nearest rider receive an offer?** The restaurant’s `READY` update and queue insertion commit together. A worker checks every 100 ms for up to 32 due jobs. An R*Tree query narrows the search, then Haversine distance ranks eligible riders within 5 km by default. If no rider has capacity, the worker retries after one second.
+
+**What prevents double assignment?** SQLite’s `BEGIN IMMEDIATE` serializes writes. Each order has at most one pending offer. Live offers reserve capacity alongside active deliveries. Acceptance checks the rider, deadline, freshness and available capacity, then conditionally updates an unassigned `READY` order. Assignment and queue cleanup commit together. A competing request cannot claim the same order.
+
+**What happens after 30 seconds?** Acceptance checks expiry after acquiring the write lock. A late attempt returns HTTP 409 even if the worker has not yet replaced the offer. The worker tries the next eligible rider before starting a new cycle. Riders can request immediate results or long-poll for up to 10 seconds.
+
+**How do location writes scale?** At five-second intervals, 100 riders generate about 20 updates per second. Each ping replaces one position and its spatial index entry. Storage grows with rider count. Riders silent for 60 seconds become ineligible without needing an index cleanup job.
+
+## Batching, demand and limits
+
+- **Batching.** Two compatible orders assigned to one rider can share a restaurant pickup when their destinations are within 1 km. The suggested route visits the nearer destination first. Per-order ETAs exclude the extra stop.
+- **Demand.** At equal pickup distance, dispatch normally favors a compatible batch. When at least 20 jobs are due, it favors an idle rider among tied candidates.
+- **Rate limits.** Each actor gets 120 location updates and 30 support requests per minute, counted separately per process. Excess requests return HTTP 429.
+
+## Tests and performance
+
+Run these commands in an activated virtual environment. On Windows, replace `python` with `.\.venv\Scripts\python.exe` to skip activation.
+
+~~~sh
 python -m pytest -q
-python check_stream.py
-python simulate.py
-python simulate.py 300
-```
+python simulate.py --local
+python simulate.py 300 --local
+~~~
 
-The first command uses isolated temporary databases. Run each HTTP script against a fresh evaluation database to avoid unrelated online riders receiving offers. Set URL to change the server origin. The simulator uses 100 riders, five-second pings, 20 concurrent order producers and immediate pickup/delivery. It checks unique assignments and completion within 120 seconds. It defaults to 200 orders. This measures API throughput without real travel times.
+The [integration suite](test_api.py) covers order transitions, payment replay, competing accepts, expired offers, location bursts, batching, support permissions, surge behavior, rate limits and long-poll cleanup.
 
-For Docker behind a private TLS proxy, BuildKit can mount the host trust bundle without copying it into the image. On this Cloud host use `docker build --secret id=ca,src=/etc/ssl/certs/ca-certificates.crt -t tomato-live .`.
+| Observed Windows run | Result |
+| --- | --- |
+| Automated tests | 8 passed |
+| Moving riders | 100 |
+| Orders delivered | 300 of 300 |
+| Elapsed time | 21.3 seconds against a 120-second limit |
 
-## Windows PowerShell evaluation
+The simulator defaults to 200 orders and uses 20 concurrent producers. Each `--local` run starts a separate loopback server with a fresh database, checks readiness and shuts down after the test. Rider pings run independently of offer polling. The client checks for duplicate assignments and matches completed IDs against created orders.
 
-From the extracted project directory with the dependencies installed, stop the old server with Ctrl+C. Run `python run_eval.py` using the activated virtual environment. In another activated terminal in the same directory run `python simulate.py 300`. The launcher binds only to loopback, enables test actors and the mock webhook, and uses a new SQLite database under %LOCALAPPDATA%\TomatoLive on each start. Previous runs are retained. Restart before each independent simulation. If an HTTP 500 occurs, inspect the server terminal for the exception.
+The benchmark simulates immediate pickup and delivery. It measures local API throughput with SQLite WAL `synchronous=NORMAL`. It does not establish hosted performance or sustained capacity for 50,000 daily orders.
 
-### One-command load test
+## Deployment and configuration
 
-Run `python simulate.py 300 --local` with the project dependencies installed. On Windows you can run `.\.venv\Scripts\python.exe simulate.py 300 --local` without activation. This launches a separate loopback server on an available port, waits for health, tests all HTTP endpoints used by the simulator against a new database and stops that server afterward. Existing servers and databases are left alone. Every ten seconds the simulator reports cumulative READY, accepted offer and delivered counts. The 120-second budget includes actor creation and all orders after server startup.
+See [DEPLOY.md](DEPLOY.md) for Windows and Render instructions. The [Render Blueprint](render.yaml) runs one Uvicorn worker. For Docker with a persistent local volume, use the following commands in a POSIX shell.
 
-The simulator keeps rider pings independent of offer polling. GET /api/riders/{id}/offers still returns immediately by default. Optional ?wait=8 waits up to eight seconds for the worker to commit a new offer, then reads current database state. Notifications are process-local. The test launcher uses SQLite WAL synchronous=NORMAL to reduce disk flushes for disposable test data. The deployed server keeps default SQLite durability. A local test does not measure remote network or host limits.
+~~~sh
+export JWT_SECRET="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+docker build -t tomato-live .
+docker run --rm -p 127.0.0.1:8000:8000 -v tomato-data:/data -e JWT_SECRET tomato-live
+~~~
+
+| Variable | Purpose |
+| --- | --- |
+| `JWT_SECRET` | Signing key. Keep it stable across restarts to preserve token validity. |
+| `EVAL_ENABLED` | Set to `1` to expose test actor creation. |
+| `WEBHOOK_SECRET` | The assignment’s mock provider uses `whsec_aiopen_r2_test`. |
+| `DB` | SQLite path. Docker uses `/data/tomato.db`. The free Render demo uses `/tmp/tomato.db`. |
+| `RADIUS_KM` | Maximum rider search radius. Defaults to `5`. |
+| `PORT` | HTTP port. Local launchers default to `8000`. |
+| `OPENAI_API_KEY` | Optional external support tool selection. |
+
+For local admin testing, run the following in a POSIX shell with the same exported `JWT_SECRET` as the server.
+
+~~~sh
+python -c 'from api import token; print(token("ops", "admin"))'
+~~~
+
+The evaluation launchers enable public fixture creation and the known test secret. For private use, start Uvicorn directly with independent secrets, disable evaluation access and provision actors separately. Keep credentials out of Git.
+
+**Storage and scale.** Queued jobs survive restarts only when the database file persists. SQLite has one writer, and long-poll notifications and rate limits are process-local. A multi-host deployment would need shared transactional storage, shared rate limits and cross-process event delivery.

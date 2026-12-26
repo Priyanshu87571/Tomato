@@ -252,3 +252,40 @@ python -c 'from api import token; print(token("ops", "admin"))'
 The evaluation launchers enable public fixture creation and the known test secret. For private use, start Uvicorn directly with independent secrets, disable evaluation access and provision actors separately. Keep credentials out of Git.
 
 **Storage and scale.** Queued jobs survive restarts only when the database file persists. SQLite has one writer, and long-poll notifications and rate limits are process-local. A multi-host deployment would need shared transactional storage, shared rate limits and cross-process event delivery.
+
+## Evaluation guide
+
+[Architecture, data model and trade-offs](ARCHITECTURE.md) · [Environment example](.env.example)
+
+### Test logins
+
+The demo issues short-lived test identities on demand. No shared passwords are required. In Swagger UI, execute `POST /api/eval/actors` with the sample body above. Copy an actor's token into **Authorize**. Switch tokens when changing roles.
+
+| Role | Credential source | Test action |
+| --- | --- | --- |
+| Customer | customers[0].token | Create and track an order or ask about a delay |
+| Restaurant | restaurants[0].token | Accept a paid order and mark it ready |
+| Rider | riders[0].token | Update position, accept offers and deliver |
+| Admin | Local operator token command above | Inspect delay classifications |
+
+The fixture endpoint does not issue admin credentials. Tokens expire after 24 hours. The local evaluation launcher configures mock payments automatically. For a direct Uvicorn launch, export variables from the example through your shell or hosting dashboard. The application does not load a .env file automatically. The published webhook value is a public test fixture. Keep real signing keys private.
+
+### Feature status
+
+| Area | Status and scope |
+| --- | --- |
+| M1–M2 | Implemented JWT roles, validation, order transitions, cancellation and idempotency |
+| M3–M4 | Implemented location indexing, offline detection, queued dispatch, expiry and capacity checks |
+| M5–M6 | Implemented SSE tracking, estimated arrival and signed mock payments |
+| M7 | Implemented authorized support tools and delay classification. Local classifier tested. External model integration optional and unverified. |
+| G1–G2 | Eight automated tests and a 100-rider simulator with 200 orders by default |
+| Bonus | Advisory two-order routes, demand-based distance tie-breaking and process-local rate limits |
+
+### AI usage log
+
+| Stage | Assistance and verification |
+| --- | --- |
+| Design and implementation | ChatGPT/Codex generated the initial backend and substantial implementation code, including dispatch transactions, API handlers, tracking, support tools and routing. |
+| Testing and debugging | Codex generated the integration tests and load simulator and revised them after Windows setup issues, an HTTP 500 and a simulation timeout. The submitter ran the Windows tests and confirmed the 300-order result above. |
+| Deployment and documentation | Codex drafted the Docker, CI and Render configuration and documentation. The submitter published the repository and deployed it on Render. A live test checked location, ETA and status events. |
+| Runtime AI | The optional model chooses a read-only tool. The offline classifier provides a fallback. Authorized database records supply the facts shown to customers. |
